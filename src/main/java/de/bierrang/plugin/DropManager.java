@@ -1,6 +1,5 @@
 package de.bierrang.plugin;
 
-import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
@@ -11,7 +10,15 @@ import java.io.File;
 import java.io.IOException;
 import java.time.LocalDate;
 import java.time.temporal.WeekFields;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.UUID;
 
 public class DropManager {
 
@@ -21,17 +28,31 @@ public class DropManager {
 
     private final List<ItemStack> itemPool = new ArrayList<>();
     private final Map<UUID, Integer> weeklyDrops = new HashMap<>();
-    private final Map<UUID, Integer> storedWeek = new HashMap<>();
-    
-    // NEU: Speichert, welche "Limitierten Items" ein Spieler schon bekommen hat (z.B. BEACON)
+    private final Map<UUID, String> storedWeek = new HashMap<>();
     private final Map<UUID, Set<Material>> receivedRareItems = new HashMap<>();
+    private final Map<UUID, Set<Material>> pendingRareItems = new HashMap<>();
+
+    private final Random random = new Random();
 
     public DropManager(BierSkyDrop plugin) {
         this.plugin = plugin;
         this.dataFile = new File(plugin.getDataFolder(), "data.yml");
-        if (!dataFile.exists()) {
-            try { dataFile.createNewFile(); } catch (IOException e) { e.printStackTrace(); }
+
+        if (!plugin.getDataFolder().exists()
+                && !plugin.getDataFolder().mkdirs()) {
+            plugin.getLogger().severe("Plugin-Datenordner konnte nicht erstellt werden.");
         }
+
+        if (!dataFile.exists()) {
+            try {
+                if (!dataFile.createNewFile()) {
+                    plugin.getLogger().warning("Datendatei konnte nicht erstellt werden.");
+                }
+            } catch (IOException e) {
+                plugin.getLogger().severe("Datendatei konnte nicht erstellt werden: " + e.getMessage());
+            }
+        }
+
         this.dataConfig = YamlConfiguration.loadConfiguration(dataFile);
     }
 
@@ -40,169 +61,313 @@ public class DropManager {
         weeklyDrops.clear();
         storedWeek.clear();
         receivedRareItems.clear();
+        pendingRareItems.clear();
 
-        // Pool laden
         List<?> list = dataConfig.getList("pool");
+
         if (list != null) {
-            for (Object o : list) {
+            for (Object object : list) {
                 try {
                     ItemStack item = null;
-                    if (o instanceof ItemStack stack) item = stack;
-                    else if (o instanceof ConfigurationSection section) item = ItemStack.deserialize(section.getValues(true));
-                    else if (o instanceof Map map) item = ItemStack.deserialize(map);
 
-                    if (item != null && item.getType() != Material.AIR && item.getAmount() > 0) {
+                    if (object instanceof ItemStack stack) {
+                        item = stack.clone();
+                    } else if (object instanceof ConfigurationSection section) {
+                        item = ItemStack.deserialize(section.getValues(true));
+                    } else if (object instanceof Map<?, ?> map) {
+                        Map<String, Object> values = new HashMap<>();
+
+                        for (Map.Entry<?, ?> entry : map.entrySet()) {
+                            if (entry.getKey() instanceof String key) {
+                                values.put(key, entry.getValue());
+                            }
+                        }
+
+                        item = ItemStack.deserialize(values);
+                    }
+
+                    if (item != null
+                            && item.getType() != Material.AIR
+                            && item.getAmount() > 0) {
                         itemPool.add(item);
                     }
                 } catch (Exception e) {
-                    plugin.getLogger().severe("Fehler beim Laden eines Pool-Items: " + e.getMessage());
+                    plugin.getLogger().severe("Pool-Item konnte nicht geladen werden: " + e.getMessage());
                 }
             }
         }
 
-        // Spieler Daten laden
-        if (dataConfig.isConfigurationSection("players")) {
-            for (String key : dataConfig.getConfigurationSection("players").getKeys(false)) {
-                try {
-                    UUID uuid = UUID.fromString(key);
-                    int drops = dataConfig.getInt("players." + key + ".drops", 0);
-                    int week = dataConfig.getInt("players." + key + ".week", getCurrentWeek());
-                    weeklyDrops.put(uuid, drops);
-                    storedWeek.put(uuid, week);
-                    
-                    // NEU: Laden der erhaltenen Rare-Items
-                    List<String> rareList = dataConfig.getStringList("players." + key + ".rareItems");
-                    Set<Material> rares = new HashSet<>();
-                    for (String matName : rareList) {
-                        try { rares.add(Material.valueOf(matName)); } catch (Exception ignored) {}
+        ConfigurationSection players = dataConfig.getConfigurationSection("players");
+
+        if (players == null) {
+            return;
+        }
+
+        String currentWeek = getCurrentWeekKey();
+
+        for (String key : players.getKeys(false)) {
+            try {
+                UUID uuid = UUID.fromString(key);
+                String base = "players." + key;
+
+                int drops = Math.max(0, dataConfig.getInt(base + ".drops", 0));
+                String week = dataConfig.getString(base + ".week");
+
+                if (week == null) {
+                    int legacyWeek = dataConfig.getInt(base + ".week", -1);
+                    week = legacyWeek == LocalDate.now().get(WeekFields.ISO.weekOfWeekBasedYear())
+                            ? currentWeek
+                            : "legacy-" + legacyWeek;
+                }
+
+                weeklyDrops.put(uuid, drops);
+                storedWeek.put(uuid, week);
+
+                Set<Material> rares = new HashSet<>();
+
+                for (String materialName : dataConfig.getStringList(base + ".rareItems")) {
+                    try {
+                        rares.add(Material.valueOf(materialName));
+                    } catch (IllegalArgumentException e) {
+                        plugin.getLogger().warning("Ungültiges Rare-Item in data.yml: " + materialName);
                     }
-                    receivedRareItems.put(uuid, rares);
-                    
-                } catch (IllegalArgumentException ignored) {}
+                }
+
+                receivedRareItems.put(uuid, rares);
+
+            } catch (IllegalArgumentException e) {
+                plugin.getLogger().warning("Ungültige Spieler-UUID in data.yml: " + key);
             }
         }
     }
 
-    public void save() {
-        dataConfig.set("pool", itemPool);
+    public synchronized void save() {
+        dataConfig.set("pool", getPool());
+
+        Set<UUID> allPlayers = new HashSet<>();
+        allPlayers.addAll(weeklyDrops.keySet());
+        allPlayers.addAll(storedWeek.keySet());
+        allPlayers.addAll(receivedRareItems.keySet());
+
         dataConfig.set("players", null);
 
-        for (UUID uuid : weeklyDrops.keySet()) {
-            String base = "players." + uuid.toString();
-            dataConfig.set(base + ".drops", weeklyDrops.get(uuid));
-            dataConfig.set(base + ".week", storedWeek.get(uuid));
-            
-            // NEU: Speichern der Rare-Items
-            Set<Material> rares = receivedRareItems.get(uuid);
-            if (rares != null) {
-                List<String> rareNames = new ArrayList<>();
-                for (Material m : rares) rareNames.add(m.name());
-                dataConfig.set(base + ".rareItems", rareNames);
+        for (UUID uuid : allPlayers) {
+            String base = "players." + uuid;
+
+            dataConfig.set(base + ".drops", weeklyDrops.getOrDefault(uuid, 0));
+            dataConfig.set(base + ".week", storedWeek.getOrDefault(uuid, getCurrentWeekKey()));
+
+            Set<Material> rares = receivedRareItems.getOrDefault(uuid, Collections.emptySet());
+            List<String> rareNames = new ArrayList<>();
+
+            for (Material material : rares) {
+                rareNames.add(material.name());
+            }
+
+            dataConfig.set(base + ".rareItems", rareNames);
+        }
+
+        try {
+            dataConfig.save(dataFile);
+        } catch (IOException e) {
+            plugin.getLogger().severe("Datendatei konnte nicht gespeichert werden: " + e.getMessage());
+            e.printStackTrace();
+        }
+    }
+
+    private String getCurrentWeekKey() {
+        LocalDate now = LocalDate.now();
+        WeekFields fields = WeekFields.ISO;
+
+        int year = now.get(fields.weekBasedYear());
+        int week = now.get(fields.weekOfWeekBasedYear());
+
+        return String.format("%04d-W%02d", year, week);
+    }
+
+    public synchronized void checkWeeklyReset(UUID uuid, int maxDrops) {
+        if (maxDrops <= 0) {
+            return;
+        }
+
+        String currentWeek = getCurrentWeekKey();
+        String savedWeek = storedWeek.get(uuid);
+
+        if (!currentWeek.equals(savedWeek)) {
+            weeklyDrops.put(uuid, maxDrops);
+            storedWeek.put(uuid, currentWeek);
+            receivedRareItems.put(uuid, new HashSet<>());
+            pendingRareItems.remove(uuid);
+            save();
+        } else {
+            weeklyDrops.putIfAbsent(uuid, maxDrops);
+        }
+    }
+
+    public synchronized boolean hasReceivedRareItem(UUID uuid, Material material) {
+        return receivedRareItems.getOrDefault(uuid, Collections.emptySet()).contains(material);
+    }
+
+    public synchronized boolean hasPendingRareItem(UUID uuid, Material material) {
+        return pendingRareItems.getOrDefault(uuid, Collections.emptySet()).contains(material);
+    }
+
+    public synchronized boolean reserveRareItems(UUID uuid, List<ItemStack> loot) {
+        boolean containsBeacon = loot.stream()
+                .filter(item -> item != null && item.getType() != Material.AIR)
+                .anyMatch(item -> item.getType() == Material.BEACON);
+
+        if (!containsBeacon) {
+            return true;
+        }
+
+        if (hasReceivedRareItem(uuid, Material.BEACON)
+                || hasPendingRareItem(uuid, Material.BEACON)) {
+            return false;
+        }
+
+        pendingRareItems.computeIfAbsent(uuid, key -> new HashSet<>())
+                .add(Material.BEACON);
+
+        return true;
+    }
+
+    public synchronized void completeDrop(UUID uuid, List<ItemStack> loot, boolean successful) {
+        boolean containsBeacon = loot.stream()
+                .filter(item -> item != null && item.getType() != Material.AIR)
+                .anyMatch(item -> item.getType() == Material.BEACON);
+
+        if (!containsBeacon) {
+            return;
+        }
+
+        Set<Material> pending = pendingRareItems.get(uuid);
+
+        if (pending != null) {
+            pending.remove(Material.BEACON);
+
+            if (pending.isEmpty()) {
+                pendingRareItems.remove(uuid);
             }
         }
 
-        try { dataConfig.save(dataFile); } 
-        catch (IOException e) { e.printStackTrace(); }
-    }
-
-    private int getCurrentWeek() {
-        return LocalDate.now().get(WeekFields.ISO.weekOfWeekBasedYear());
-    }
-
-    public void checkWeeklyReset(UUID uuid, int maxDrops) {
-        int currentWeek = getCurrentWeek();
-        int savedWeek = storedWeek.getOrDefault(uuid, -1);
-
-        if (savedWeek != currentWeek) {
-            weeklyDrops.put(uuid, maxDrops);
-            storedWeek.put(uuid, currentWeek);
-            // NEU: Wochenreset löscht auch die erhaltenen Rare-Items
-            receivedRareItems.put(uuid, new HashSet<>());
+        if (successful) {
+            receivedRareItems.computeIfAbsent(uuid, key -> new HashSet<>())
+                    .add(Material.BEACON);
             save();
         }
     }
-    
-    // NEU: Prüfen ob Spieler dieses Item schon hatte
-    public boolean hasReceivedRareItem(UUID uuid, Material mat) {
-        return receivedRareItems.getOrDefault(uuid, new HashSet<>()).contains(mat);
+
+    public synchronized int getDrops(UUID uuid) {
+        return weeklyDrops.getOrDefault(uuid, 0);
     }
-    
-    // NEU: Item als erhalten markieren
-    public void addRareItemReceived(UUID uuid, Material mat) {
-        receivedRareItems.computeIfAbsent(uuid, k -> new HashSet<>()).add(mat);
+
+    public synchronized boolean hasDrops(UUID uuid) {
+        return getDrops(uuid) > 0;
+    }
+
+    public synchronized boolean useDrop(UUID uuid) {
+        int current = weeklyDrops.getOrDefault(uuid, 0);
+
+        if (current <= 0) {
+            return false;
+        }
+
+        weeklyDrops.put(uuid, current - 1);
+        save();
+
+        return true;
+    }
+
+    public synchronized void refundDrop(UUID uuid) {
+        weeklyDrops.merge(uuid, 1, Integer::sum);
         save();
     }
 
-    public int getDrops(UUID uuid) { return weeklyDrops.getOrDefault(uuid, 0); }
-    public boolean hasDrops(UUID uuid) { return getDrops(uuid) > 0; }
-    public void useDrop(UUID uuid) {
-        int current = weeklyDrops.getOrDefault(uuid, 0);
-        if (current > 0) {
-            weeklyDrops.put(uuid, current - 1);
-            save();
+    public synchronized List<ItemStack> getPool() {
+        List<ItemStack> copy = new ArrayList<>();
+
+        for (ItemStack item : itemPool) {
+            if (item != null && item.getType() != Material.AIR) {
+                copy.add(item.clone());
+            }
         }
+
+        return copy;
     }
-    public List<ItemStack> getPool() { return itemPool; }
 
-    // NEU: generateLoot mit UUID für Limitierung
-    public List<ItemStack> generateLoot(UUID playerUUID) {
-        if (itemPool.isEmpty()) return new ArrayList<>();
+    public synchronized void replacePool(List<ItemStack> newPool) {
+        itemPool.clear();
 
-        List<ItemStack> loot = new ArrayList<>();
-        List<ItemStack> poolCopy = new ArrayList<>(itemPool);
-        Collections.shuffle(poolCopy);
+        for (ItemStack item : newPool) {
+            if (item != null && item.getType() != Material.AIR && item.getAmount() > 0) {
+                ItemStack copy = item.clone();
+                copy.setAmount(1);
+                itemPool.add(copy);
+            }
+        }
 
-        boolean headUsed = false;
-        boolean beaconUsed = false; // Wir erlauben nur 1 Beacon pro Drop, zusätzlich zur Wochenlimitierung
-        int itemsGenerated = 0;
-        Random random = new Random();
+        save();
+    }
 
-        // Temporäre Liste für mögliche Items
+    public synchronized List<ItemStack> generateLoot(UUID playerUUID) {
+        if (itemPool.isEmpty()) {
+            return new ArrayList<>();
+        }
+
         List<ItemStack> possibleRewards = new ArrayList<>();
 
-        // Erstmal schauen, was möglich ist
-        for (ItemStack poolItem : poolCopy) {
-             if (poolItem != null && poolItem.getType() != Material.AIR) {
-                 possibleRewards.add(poolItem);
-             }
+        for (ItemStack item : itemPool) {
+            if (item == null || item.getType() == Material.AIR) {
+                continue;
+            }
+
+            if (item.getType() == Material.BEACON
+                    && (hasReceivedRareItem(playerUUID, Material.BEACON)
+                    || hasPendingRareItem(playerUUID, Material.BEACON))) {
+                continue;
+            }
+
+            possibleRewards.add(item);
         }
 
-        // Mischen für Zufall
-        Collections.shuffle(possibleRewards);
+        Collections.shuffle(possibleRewards, random);
+
+        List<ItemStack> loot = new ArrayList<>();
+        boolean headUsed = false;
+        boolean beaconUsed = false;
 
         for (ItemStack poolItem : possibleRewards) {
-            if (itemsGenerated >= 5) break;
-
-            Material mat = poolItem.getType();
-
-            // Kopf Limitierung (nur 1 pro Drop)
-            if (mat == Material.PLAYER_HEAD && headUsed) continue;
-
-            // Beacon Limitierung (Wochenlimit & 1 pro Drop)
-            if (mat == Material.BEACON) {
-                if (beaconUsed) continue; // Schon einen Beacon im aktuellen Drop generiert?
-                if (hasReceivedRareItem(playerUUID, Material.BEACON)) {
-                    // Spieler hat diese Woche schon einen Beacon -> Überspringen
-                    continue;
-                }
+            if (loot.size() >= 5) {
+                break;
             }
 
-            // Item erstellen
+            Material material = poolItem.getType();
+
+            if (material == Material.PLAYER_HEAD && headUsed) {
+                continue;
+            }
+
+            if (material == Material.BEACON && beaconUsed) {
+                continue;
+            }
+
             ItemStack reward = poolItem.clone();
-            if (mat == Material.PLAYER_HEAD) {
+
+            if (material == Material.PLAYER_HEAD || material == Material.BEACON) {
                 reward.setAmount(1);
-                headUsed = true;
-            } else if (mat == Material.BEACON) {
-                reward.setAmount(1);
-                beaconUsed = true;
-                // Als erhalten markieren
-                addRareItemReceived(playerUUID, Material.BEACON);
+
+                if (material == Material.PLAYER_HEAD) {
+                    headUsed = true;
+                } else {
+                    beaconUsed = true;
+                }
             } else {
-                reward.setAmount(random.nextInt(5) + 1);
+                int maximum = Math.min(5, Math.max(1, material.getMaxStackSize()));
+                reward.setAmount(random.nextInt(maximum) + 1);
             }
-            
+
             loot.add(reward);
-            itemsGenerated++;
         }
 
         return loot;

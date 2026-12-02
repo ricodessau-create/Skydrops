@@ -19,33 +19,46 @@ public class DropListener implements Listener {
     }
 
     @EventHandler
-    public void onClose(InventoryCloseEvent e) {
-        if (e.getView().getTitle().equals("§cSkyDrop Pool (Items reinlegen)")) {
-            List<ItemStack> newPool = new ArrayList<>();
-            Inventory inv = e.getInventory();
-            
-            plugin.getLogger().info("--- SKYDROP SETUP GESCHLOSSEN ---");
-            int count = 0;
+    public void onClose(InventoryCloseEvent event) {
+        Inventory inventory = event.getView().getTopInventory();
 
-            for (ItemStack item : inv.getContents()) {
-                if (item != null && item.getType() != Material.AIR) {
-                    ItemStack clone = item.clone();
-                    clone.setAmount(1);
-                    newPool.add(clone);
-                    count++;
-                    plugin.getLogger().info("Item gefunden zum Speichern: " + item.getType());
-                }
+        if (!(inventory.getHolder() instanceof SkyDropSetupHolder)) {
+            return;
+        }
+
+        if (!event.getPlayer().hasPermission("skydrop.admin")) {
+            event.getPlayer().sendMessage("§cKeine Berechtigung zum Speichern des SkyDrop-Pools.");
+            return;
+        }
+
+        List<ItemStack> newPool = new ArrayList<>();
+
+        for (ItemStack item : inventory.getContents()) {
+            if (item == null || item.getType() == Material.AIR || item.getAmount() <= 0) {
+                continue;
             }
 
-            plugin.getDropManager().getPool().clear();
-            plugin.getDropManager().getPool().addAll(newPool);
-            plugin.getDropManager().save();
-            
-            plugin.getLogger().info("Gesamt Items gespeichert: " + count);
-            plugin.getLogger().info("Pool Größe im Speicher: " + plugin.getDropManager().getPool().size());
-            plugin.getLogger().info("---------------------------------");
+            ItemStack clone = item.clone();
+            clone.setAmount(1);
+            newPool.add(clone);
+        }
 
-            e.getPlayer().sendMessage("§aSkyDrop Pool gespeichert! (" + count + " Items)");
+        try {
+            plugin.getDropManager().replacePool(newPool);
+
+            event.getPlayer().sendMessage(
+                    "§aSkyDrop Pool gespeichert! (" + newPool.size() + " Items)"
+            );
+
+            plugin.getLogger().info(
+                    "SkyDrop-Pool wurde von " + event.getPlayer().getName()
+                            + " aktualisiert. Einträge: " + newPool.size()
+            );
+
+        } catch (Exception e) {
+            event.getPlayer().sendMessage("§cFehler beim Speichern des SkyDrop-Pools.");
+            plugin.getLogger().severe("SkyDrop-Pool konnte nicht gespeichert werden: " + e.getMessage());
+            e.printStackTrace();
         }
     }
 }

@@ -23,82 +23,144 @@ public class SkyCommand implements CommandExecutor {
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
-        if (!(sender instanceof Player p)) return true;
+        if (!(sender instanceof Player player)) {
+            sender.sendMessage("Dieser Befehl kann nur von einem Spieler ausgeführt werden.");
+            return true;
+        }
 
-        if (args.length == 1 && args[0].equalsIgnoreCase("setup")) {
-            if (!p.hasPermission("skydrop.admin")) {
-                p.sendMessage(ChatColor.RED + "Keine Rechte.");
+        if (args.length > 0) {
+            if (args.length == 1 && args[0].equalsIgnoreCase("setup")) {
+                if (!player.hasPermission("skydrop.admin")) {
+                    player.sendMessage(ChatColor.RED + "Keine Rechte.");
+                    return true;
+                }
+
+                openSetupGUI(player);
                 return true;
             }
-            openSetupGUI(p);
+
+            player.sendMessage(ChatColor.RED + "Verwendung: /skydrop oder /skydrop setup");
             return true;
         }
 
-        int maxDrops = getWeeklyDrops(p);
-        if (maxDrops == 0) {
-            p.sendMessage(ChatColor.RED + "Du hast keine Berechtigung für SkyDrops.");
+        int maxDrops = getWeeklyDrops(player);
+
+        if (maxDrops <= 0) {
+            player.sendMessage(ChatColor.RED + "Du hast keine Berechtigung für SkyDrops.");
             return true;
         }
 
-        plugin.getDropManager().checkWeeklyReset(p.getUniqueId(), maxDrops);
+        DropManager manager = plugin.getDropManager();
+        manager.checkWeeklyReset(player.getUniqueId(), maxDrops);
 
-        if (!plugin.getDropManager().hasDrops(p.getUniqueId())) {
-            p.sendMessage(ChatColor.RED + "Du hast deine wöchentlichen SkyDrops bereits verbraucht.");
+        if (!manager.hasDrops(player.getUniqueId())) {
+            player.sendMessage(ChatColor.RED + "Du hast deine wöchentlichen SkyDrops bereits verbraucht.");
             return true;
         }
 
-        if (plugin.getDropManager().getPool().isEmpty()) {
-            p.sendMessage(ChatColor.RED + "Fehler: Es wurden keine Items für SkyDrops konfiguriert.");
-            p.sendMessage(ChatColor.GRAY + "Ein Admin muss '/skydrop setup' nutzen.");
+        List<ItemStack> loot = manager.generateLoot(player.getUniqueId());
+
+        if (loot.isEmpty()) {
+            player.sendMessage(ChatColor.RED + "Es konnte kein Loot generiert werden.");
             return true;
         }
 
-        // --- FIX START ---
-        // 1. Loot generieren (mit Spieler UUID für Beacon Limit)
-        List<ItemStack> loot = plugin.getDropManager().generateLoot(p.getUniqueId());
-        
-        // 2. Prüfen ob Loot leer ist
-        if (loot == null || loot.isEmpty()) {
-            p.sendMessage(ChatColor.RED + "Fehler: Konnte keinen Loot generieren. Pool defekt?");
+        if (!manager.reserveRareItems(player.getUniqueId(), loot)) {
+            player.sendMessage(ChatColor.RED + "Ein seltenes Item ist bereits für dich reserviert.");
             return true;
         }
 
-        // 3. Drop verbrauchen (erst jetzt!)
-        plugin.getDropManager().useDrop(p.getUniqueId());
-        // --- FIX ENDE ---
+        if (!manager.useDrop(player.getUniqueId())) {
+            manager.completeDrop(player.getUniqueId(), loot, false);
+            player.sendMessage(ChatColor.RED + "Dein SkyDrop konnte nicht reserviert werden.");
+            return true;
+        }
 
-        World world = p.getWorld();
-        Location playerLoc = p.getLocation();
+        World world = player.getWorld();
+        Location playerLocation = player.getLocation();
 
         double offsetX = (Math.random() - 0.5) * 10;
         double offsetZ = (Math.random() - 0.5) * 10;
-        int x = (int) (playerLoc.getX() + offsetX);
-        int z = (int) (playerLoc.getZ() + offsetZ);
+
+        int x = (int) Math.floor(playerLocation.getX() + offsetX);
+        int z = (int) Math.floor(playerLocation.getZ() + offsetZ);
+
+        int chunkX = x >> 4;
+        int chunkZ = z >> 4;
+
+        if (!world.isChunkLoaded(chunkX, chunkZ)) {
+            world.getChunkAt(chunkX, chunkZ).load();
+        }
+
         int y = world.getHighestBlockYAt(x, z);
+        Location dropLocation = new Location(world, x + 0.5, y + 1, z + 0.5);
 
-        Location dropLoc = new Location(world, x + 0.5, y + 1, z + 0.5);
+        ChestSpawner spawner = new ChestSpawner(plugin);
 
-        // 4. Kiste spawnen mit garantiertem Loot
-        new ChestSpawner(plugin).spawnChest(dropLoc, loot);
+        boolean started = spawner.spawnChest(
+                dropLocation,
+                loot,
+                successful -> {
+                    manager.completeDrop(player.getUniqueId(), loot, successful);
 
-        int remaining = plugin.getDropManager().getDrops(p.getUniqueId());
-        p.sendMessage(ChatColor.GREEN + "SkyDrop abgeworfen! Noch übrig: " + remaining);
+                    if (successful) {
+                        player.sendMessage(ChatColor.GREEN + "Dein SkyDrop wurde erfolgreich ausgeliefert!");
+                    } else {
+                        manager.refundDrop(player.getUniqueId());
+                        player.sendMessage(ChatColor.RED + "Dein SkyDrop ist fehlgeschlagen. Der Drop wurde zurückerstattet.");
+                    }
+                }
+        );
+
+        if (!started) {
+            manager.completeDrop(player.getUniqueId(), loot, false);
+            manager.refundDrop(player.getUniqueId());
+            player.sendMessage(ChatColor.RED + "Der SkyDrop konnte nicht gestartet werden. Dein Drop wurde zurückerstattet.");
+            return true;
+        }
+
+        int remaining = manager.getDrops(player.getUniqueId());
+
+        player.sendMessage(
+                ChatColor.GREEN + "SkyDrop gestartet! Noch übrig: " + remaining
+        );
 
         return true;
     }
 
-    private int getWeeklyDrops(Player p) {
+    private int getWeeklyDrops(Player player) {
         for (int i = 9; i >= 1; i--) {
-            if (p.hasPermission("skydrop.use." + i)) return i;
+            if (player.hasPermission("skydrop.use." + i)) {
+                return i;
+            }
         }
+
         return 0;
     }
 
-    private void openSetupGUI(Player p) {
-        Inventory inv = Bukkit.createInventory(null, 54, "§cSkyDrop Pool (Items reinlegen)");
-        for (ItemStack item : plugin.getDropManager().getPool()) {
-            inv.addItem(item);
+    private void openSetupGUI(Player player) {
+        List<ItemStack> pool = plugin.getDropManager().getPool();
+
+        if (pool.size() > 54) {
+            player.sendMessage(ChatColor.RED + "Der Loot-Pool enthält mehr als 54 Einträge.");
+            player.sendMessage(ChatColor.YELLOW + "Die Setup-GUI wurde zum Schutz deiner Items nicht geöffnet.");
+            return;
         }
-        p.openInventory(inv);
+
+        SkyDropSetupHolder holder = new SkyDropSetupHolder();
+
+        Inventory inventory = Bukkit.createInventory(
+                holder,
+                54,
+                "§cSkyDrop Pool (Items reinlegen)"
+        );
+
+        holder.setInventory(inventory);
+
+        for (ItemStack item : pool) {
+            inventory.addItem(item.clone());
+        }
+
+        player.openInventory(inventory);
     }
 }

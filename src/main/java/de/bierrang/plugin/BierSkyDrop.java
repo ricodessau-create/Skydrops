@@ -1,5 +1,6 @@
 package de.bierrang.plugin;
 
+import org.bukkit.command.PluginCommand;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public class BierSkyDrop extends JavaPlugin {
@@ -10,15 +11,45 @@ public class BierSkyDrop extends JavaPlugin {
     @Override
     public void onEnable() {
         instance = this;
+
         saveDefaultConfig();
 
-        dropManager = new DropManager(this);
-        dropManager.load();
+        try {
+            dropManager = new DropManager(this);
+            dropManager.load();
 
-        getCommand("skydrop").setExecutor(new SkyCommand(this));
-        getServer().getPluginManager().registerEvents(new DropListener(this), this);
+            PluginCommand command = getCommand("skydrop");
 
-        getLogger().info("BierSkyDrop geladen!");
+            if (command == null) {
+                getLogger().severe("Der Befehl skydrop ist nicht in plugin.yml registriert.");
+                getServer().getPluginManager().disablePlugin(this);
+                return;
+            }
+
+            command.setExecutor(new SkyCommand(this));
+
+            getServer().getPluginManager().registerEvents(
+                    new DropListener(this),
+                    this
+            );
+
+            getLogger().info("BierSkyDrop erfolgreich geladen.");
+
+        } catch (Exception e) {
+            getLogger().severe("BierSkyDrop konnte nicht gestartet werden: " + e.getMessage());
+            e.printStackTrace();
+            getServer().getPluginManager().disablePlugin(this);
+        }
+    }
+
+    @Override
+    public void onDisable() {
+        if (dropManager != null) {
+            dropManager.save();
+        }
+
+        getLogger().info("BierSkyDrop wurde beendet.");
+        instance = null;
     }
 
     public static BierSkyDrop getInstance() {

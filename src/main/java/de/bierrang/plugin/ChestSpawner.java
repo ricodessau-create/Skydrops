@@ -5,6 +5,7 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Particle;
 import org.bukkit.Sound;
+import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.Chest;
 import org.bukkit.entity.ArmorStand;
@@ -16,165 +17,369 @@ import org.bukkit.scheduler.BukkitRunnable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.function.Consumer;
 
 public class ChestSpawner {
 
     private final BierSkyDrop plugin;
+    private final Random random = new Random();
 
     public ChestSpawner(BierSkyDrop plugin) {
         this.plugin = plugin;
     }
 
-    public void spawnChest(Location targetLoc, List<ItemStack> loot) {
-        if (loot == null || loot.isEmpty()) {
-            plugin.getLogger().warning("Spawn abgebrochen: Kein Loot vorhanden.");
-            return;
+    public boolean spawnChest(Location targetLoc, List<ItemStack> loot, Consumer<Boolean> completion) {
+        if (targetLoc == null || targetLoc.getWorld() == null || loot == null || loot.isEmpty()) {
+            plugin.getLogger().warning("SkyDrop abgebrochen: Ungültiges Ziel oder leerer Loot.");
+            return false;
         }
-        
-        plugin.getLogger().info("Spawne Kiste mit " + loot.size() + " Items.");
 
-        Location startLoc = targetLoc.clone().add(0, 25, 0);
+        World world = targetLoc.getWorld();
+        int chunkX = targetLoc.getBlockX() >> 4;
+        int chunkZ = targetLoc.getBlockZ() >> 4;
 
-        ArmorStand stand = (ArmorStand) startLoc.getWorld().spawnEntity(startLoc, EntityType.ARMOR_STAND);
-        stand.setVisible(false);
-        stand.setGravity(false);
-        stand.setCanPickupItems(false);
-        stand.setInvulnerable(true);
-        stand.setMarker(false);
-        
-        stand.getEquipment().setHelmet(new ItemStack(Material.CHEST));
+        if (!world.isChunkLoaded(chunkX, chunkZ)) {
+            world.getChunkAt(chunkX, chunkZ).load();
+        }
 
-        new FallAnimation(stand, targetLoc, loot).runTaskTimer(plugin, 0L, 1L);
+        Location safeLocation = findSafeLocation(targetLoc);
+
+        if (safeLocation == null) {
+            plugin.getLogger().warning("SkyDrop abgebrochen: Keine sichere Kistenposition gefunden.");
+            return false;
+        }
+
+        List<ItemStack> lootCopy = cloneItems(loot);
+
+        if (lootCopy.isEmpty()) {
+            return false;
+        }
+
+        try {
+            Location startLoc = safeLocation.clone().add(0, 25, 0);
+
+            ArmorStand stand = (ArmorStand) world.spawnEntity(startLoc, EntityType.ARMOR_STAND);
+            stand.setVisible(false);
+            stand.setGravity(false);
+            stand.setCanPickupItems(false);
+            stand.setInvulnerable(true);
+            stand.setMarker(false);
+            stand.setSilent(true);
+            stand.setPersistent(false);
+
+            if (stand.getEquipment() == null) {
+                stand.remove();
+                return false;
+            }
+
+            stand.getEquipment().setHelmet(new ItemStack(Material.CHEST));
+
+            new FallAnimation(stand, safeLocation, lootCopy, completion).runTaskTimer(plugin, 0L, 1L);
+
+            plugin.getLogger().info("SkyDrop-Animation gestartet.");
+            return true;
+
+        } catch (Exception e) {
+            plugin.getLogger().severe("SkyDrop konnte nicht gestartet werden: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private Location findSafeLocation(Location target) {
+        World world = target.getWorld();
+
+        if (world == null) {
+            return null;
+        }
+
+        int x = target.getBlockX();
+        int z = target.getBlockZ();
+        int startY = Math.max(world.getMinHeight() + 1, target.getBlockY());
+
+        for (int y = startY; y < world.getMaxHeight() - 1 && y <= startY + 32; y++) {
+            Block floor = world.getBlockAt(x, y - 1, z);
+            Block candidate = world.getBlockAt(x, y, z);
+            Block above = world.getBlockAt(x, y + 1, z);
+
+            if (!floor.getType().isSolid() || floor.isLiquid()) {
+                continue;
+            }
+
+            if (!candidate.isPassable() || candidate.isLiquid()) {
+                continue;
+            }
+
+            if (!above.isPassable() || above.isLiquid()) {
+                continue;
+            }
+
+            return new Location(world, x + 0.5, y, z + 0.5);
+        }
+
+        return null;
+    }
+
+    private List<ItemStack> cloneItems(List<ItemStack> items) {
+        List<ItemStack> copy = new ArrayList<>();
+
+        for (ItemStack item : items) {
+            if (item != null && item.getType() != Material.AIR && item.getAmount() > 0) {
+                copy.add(item.clone());
+            }
+        }
+
+        return copy;
     }
 
     private class FallAnimation extends BukkitRunnable {
+
         private final ArmorStand stand;
         private final Location targetLoc;
         private final List<ItemStack> loot;
-        
-        private boolean placed = false;
-        private double currentY;
+        private final Consumer<Boolean> completion;
+        private final double startX;
+        private final double startZ;
         private final double targetY;
-        private int ticks = 0;
-        private final Random random = new Random();
 
-        public FallAnimation(ArmorStand stand, Location targetLoc, List<ItemStack> loot) {
+        private double currentY;
+        private int ticks;
+        private boolean finished;
+
+        private FallAnimation(
+                ArmorStand stand,
+                Location targetLoc,
+                List<ItemStack> loot,
+                Consumer<Boolean> completion
+        ) {
             this.stand = stand;
-            this.targetLoc = targetLoc;
-            this.loot = loot;
+            this.targetLoc = targetLoc.clone();
+            this.loot = cloneItems(loot);
+            this.completion = completion;
+            this.startX = stand.getLocation().getX();
+            this.startZ = stand.getLocation().getZ();
             this.currentY = stand.getLocation().getY();
             this.targetY = targetLoc.getY();
         }
 
         @Override
         public void run() {
-            if (placed || stand.isDead()) {
+            if (finished) {
                 cancel();
                 return;
             }
 
+            if (!stand.isValid() || stand.isDead() || targetLoc.getWorld() == null) {
+                finish(false);
+                return;
+            }
+
+            if (!targetLoc.getWorld().isChunkLoaded(
+                    targetLoc.getBlockX() >> 4,
+                    targetLoc.getBlockZ() >> 4
+            )) {
+                finish(false);
+                return;
+            }
+
             ticks++;
-            currentY -= 0.15; 
-            
-            Location newLoc = stand.getLocation().clone();
-            newLoc.setY(currentY);
-            
-            double shakeX = (random.nextDouble() - 0.5) * 0.05;
-            double shakeZ = (random.nextDouble() - 0.5) * 0.05;
-            newLoc.add(shakeX, 0, shakeZ);
-            
+            currentY -= 0.15;
+
+            double shakeX = Math.sin(ticks * 0.35) * 0.12;
+            double shakeZ = Math.cos(ticks * 0.35) * 0.12;
+
+            Location newLoc = new Location(
+                    targetLoc.getWorld(),
+                    startX + shakeX,
+                    Math.max(currentY, targetY),
+                    startZ + shakeZ
+            );
+
             stand.teleport(newLoc);
+            stand.setRotation((ticks * 5) % 360, 0);
 
-            float yaw = (ticks * 5) % 360;
-            stand.setRotation(yaw, 0);
+            Location particleLoc = stand.getLocation();
 
-            stand.getWorld().spawnParticle(Particle.SMOKE, stand.getLocation().add(0, -0.5, 0), 2, 0.1, 0.1, 0.1, 0.01);
-            
+            particleLoc.getWorld().spawnParticle(
+                    Particle.SMOKE,
+                    particleLoc.clone().add(0, -0.5, 0),
+                    2,
+                    0.1,
+                    0.1,
+                    0.1,
+                    0.01
+            );
+
             if (ticks % 10 == 0) {
-                stand.getWorld().spawnParticle(Particle.END_ROD, stand.getLocation().add(0, 0.5, 0), 1, 0.2, 0.2, 0.2, 0);
+                particleLoc.getWorld().spawnParticle(
+                        Particle.END_ROD,
+                        particleLoc.clone().add(0, 0.5, 0),
+                        1,
+                        0.2,
+                        0.2,
+                        0.2,
+                        0
+                );
             }
 
             if (currentY <= targetY) {
-                placeChest();
-                placed = true;
-                cancel();
+                finish(placeChest());
             }
         }
 
-        private void placeChest() {
+        private boolean placeChest() {
             stand.remove();
 
             Location loc = targetLoc.clone();
             Block block = loc.getBlock();
 
-            if (block.getType().isSolid()) {
-                block = block.getLocation().add(0, 1, 0).getBlock();
-            }
-            
-            int attempts = 0;
-            while (block.getType().isSolid() && attempts < 5) {
-                block = block.getLocation().add(0, 1, 0).getBlock();
-                attempts++;
+            Location safeLocation = findSafeLocation(loc);
+
+            if (safeLocation == null) {
+                plugin.getLogger().warning("Keine sichere Position beim Platzieren der Kiste gefunden.");
+                return safeDrop();
             }
 
-            // --- WORKAROUND START ---
-            // 1. Kiste OHNE PHYSIK setzen. Das verhindert, dass Paper/Spigot die TileEntity
-            //    durch Neighbor-Updates zurücksetzt, während wir sie befüllen wollen.
-            block.setType(Material.CHEST, false);
+            block = safeLocation.getBlock();
 
-            final Block finalBlock = block;
-            final List<ItemStack> finalLoot = new ArrayList<>(loot);
+            try {
+                block.setType(Material.CHEST, false);
 
-            // 2. Einen Tick warten, damit der Server die TileEntity sicher im Chunk verankert.
-            Bukkit.getScheduler().runTaskLater(plugin, () -> {
-                try {
-                    // 3. Den "Live"-State holen. 'false' sagt Paper: "Gib mir das echte Objekt, keinen Snapshot!"
-                    if (!(finalBlock.getState(false) instanceof Chest chest)) {
-                        plugin.getLogger().severe("Kiste ist kein TileEntity! Fallback Drop.");
-                        safeDrop(finalBlock, finalLoot);
-                        return;
-                    }
-
-                    Inventory inv = chest.getBlockInventory();
-                    
-                    // 4. Manuell setzen
-                    ItemStack[] items = finalLoot.toArray(new ItemStack[0]);
-                    inv.setContents(items);
-                    
-                    // 5. Update erzwingen (Synchronisation mit Client/Chunk)
-                    chest.update(true, true);
-
-                    // 6. Debug Check
-                    int check = 0;
-                    for (ItemStack i : inv.getContents()) {
-                        if (i != null) check += i.getAmount();
-                    }
-
-                    if (check == 0) {
-                        plugin.getLogger().severe("Inventar immer noch leer! (Paper API Bug?) Fallback Drop.");
-                        safeDrop(finalBlock, finalLoot);
-                    } else {
-                        plugin.getLogger().info("Kiste erfolgreich gefüllt mit " + check + " Items.");
-                    }
-
-                } catch (Exception e) {
-                    plugin.getLogger().severe("Schwerer Fehler beim Befüllen: " + e.getMessage());
-                    e.printStackTrace();
-                    safeDrop(finalBlock, finalLoot);
+                if (!(block.getState() instanceof Chest chest)) {
+                    removeChest(block);
+                    return safeDrop();
                 }
-            }, 1L); 
-            // --- WORKAROUND ENDE ---
 
-            block.getWorld().playSound(block.getLocation(), Sound.BLOCK_WOOD_PLACE, 2, 0.8f);
-            block.getWorld().spawnParticle(Particle.CLOUD, block.getLocation().add(0.5, 0.5, 0.5), 20, 0.3, 0.2, 0.3, 0.05);
-            block.getWorld().spawnParticle(Particle.EXPLOSION, block.getLocation().add(0.5, 0.5, 0.5), 1);
+                Inventory inventory = chest.getBlockInventory();
+                inventory.clear();
+
+                int index = 0;
+
+                for (ItemStack item : loot) {
+                    if (item == null || item.getType() == Material.AIR) {
+                        continue;
+                    }
+
+                    if (index >= inventory.getSize()) {
+                        plugin.getLogger().warning("Loot überschreitet die Kistenkapazität.");
+                        removeChest(block);
+                        return safeDrop();
+                    }
+
+                    inventory.setItem(index++, item.clone());
+                }
+
+                if (!chest.update(true, false)) {
+                    removeChest(block);
+                    return safeDrop();
+                }
+
+                if (!(block.getState() instanceof Chest placedChest)) {
+                    removeChest(block);
+                    return safeDrop();
+                }
+
+                if (!containsExpectedLoot(placedChest.getBlockInventory())) {
+                    removeChest(block);
+                    return safeDrop();
+                }
+
+                World world = block.getWorld();
+
+                world.playSound(block.getLocation(), Sound.BLOCK_WOOD_PLACE, 2, 0.8f);
+                world.spawnParticle(
+                        Particle.CLOUD,
+                        block.getLocation().add(0.5, 0.5, 0.5),
+                        20,
+                        0.3,
+                        0.2,
+                        0.3,
+                        0.05
+                );
+                world.spawnParticle(
+                        Particle.EXPLOSION,
+                        block.getLocation().add(0.5, 0.5, 0.5),
+                        1
+                );
+
+                plugin.getLogger().info("SkyDrop-Kiste erfolgreich platziert.");
+                return true;
+
+            } catch (Exception e) {
+                plugin.getLogger().severe("Fehler beim Platzieren der Kiste: " + e.getMessage());
+                removeChest(block);
+                return safeDrop();
+            }
         }
 
-        private void safeDrop(Block block, List<ItemStack> items) {
-            for (ItemStack item : items) {
+        private boolean containsExpectedLoot(Inventory inventory) {
+            int expected = 0;
+            int actual = 0;
+
+            for (ItemStack item : loot) {
                 if (item != null && item.getType() != Material.AIR) {
-                    block.getWorld().dropItemNaturally(block.getLocation().add(0.5, 1, 0.5), item);
+                    expected += item.getAmount();
                 }
+            }
+
+            for (ItemStack item : inventory.getContents()) {
+                if (item != null && item.getType() != Material.AIR) {
+                    actual += item.getAmount();
+                }
+            }
+
+            return expected > 0 && actual == expected;
+        }
+
+        private void removeChest(Block block) {
+            try {
+                if (block.getType() == Material.CHEST) {
+                    block.setType(Material.AIR, false);
+                }
+            } catch (Exception e) {
+                plugin.getLogger().severe("Kiste konnte vor der Loot-Ausgabe nicht entfernt werden: " + e.getMessage());
+            }
+        }
+
+        private boolean safeDrop() {
+            World world = targetLoc.getWorld();
+
+            if (world == null) {
+                return false;
+            }
+
+            try {
+                for (ItemStack item : loot) {
+                    if (item != null && item.getType() != Material.AIR && item.getAmount() > 0) {
+                        world.dropItemNaturally(
+                                targetLoc.clone().add(0.5, 1, 0.5),
+                                item.clone()
+                        );
+                    }
+                }
+
+                plugin.getLogger().warning("SkyDrop-Loot wurde als Boden-Drop ausgegeben.");
+                return true;
+
+            } catch (Exception e) {
+                plugin.getLogger().severe("Loot konnte nicht ausgegeben werden: " + e.getMessage());
+                return false;
+            }
+        }
+
+        private void finish(boolean successful) {
+            if (finished) {
+                return;
+            }
+
+            finished = true;
+            cancel();
+
+            if (stand.isValid()) {
+                stand.remove();
+            }
+
+            if (completion != null) {
+                completion.accept(successful);
             }
         }
     }

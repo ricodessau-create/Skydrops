@@ -1,6 +1,5 @@
 package de.bierrang.plugin;
 
-import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Particle;
@@ -10,6 +9,7 @@ import org.bukkit.block.Block;
 import org.bukkit.block.Chest;
 import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.EntityType;
+import org.bukkit.entity.Item;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.scheduler.BukkitRunnable;
@@ -229,24 +229,19 @@ public class ChestSpawner {
         private boolean placeChest() {
             stand.remove();
 
-            Location loc = targetLoc.clone();
-            Block block = loc.getBlock();
-
-            Location safeLocation = findSafeLocation(loc);
+            Location safeLocation = findSafeLocation(targetLoc);
 
             if (safeLocation == null) {
-                plugin.getLogger().warning("Keine sichere Position beim Platzieren der Kiste gefunden.");
-                return safeDrop();
+                return safeDrop(null);
             }
 
-            block = safeLocation.getBlock();
+            Block block = safeLocation.getBlock();
 
             try {
                 block.setType(Material.CHEST, false);
 
                 if (!(block.getState() instanceof Chest chest)) {
-                    removeChest(block);
-                    return safeDrop();
+                    return safeDrop(block);
                 }
 
                 Inventory inventory = chest.getBlockInventory();
@@ -260,27 +255,22 @@ public class ChestSpawner {
                     }
 
                     if (index >= inventory.getSize()) {
-                        plugin.getLogger().warning("Loot überschreitet die Kistenkapazität.");
-                        removeChest(block);
-                        return safeDrop();
+                        return safeDrop(block);
                     }
 
                     inventory.setItem(index++, item.clone());
                 }
 
                 if (!chest.update(true, false)) {
-                    removeChest(block);
-                    return safeDrop();
+                    return safeDrop(block);
                 }
 
                 if (!(block.getState() instanceof Chest placedChest)) {
-                    removeChest(block);
-                    return safeDrop();
+                    return safeDrop(block);
                 }
 
                 if (!containsExpectedLoot(placedChest.getBlockInventory())) {
-                    removeChest(block);
-                    return safeDrop();
+                    return safeDrop(block);
                 }
 
                 World world = block.getWorld();
@@ -306,8 +296,7 @@ public class ChestSpawner {
 
             } catch (Exception e) {
                 plugin.getLogger().severe("Fehler beim Platzieren der Kiste: " + e.getMessage());
-                removeChest(block);
-                return safeDrop();
+                return safeDrop(block);
             }
         }
 
@@ -330,29 +319,42 @@ public class ChestSpawner {
             return expected > 0 && actual == expected;
         }
 
-        private void removeChest(Block block) {
-            try {
-                if (block.getType() == Material.CHEST) {
-                    block.setType(Material.AIR, false);
-                }
-            } catch (Exception e) {
-                plugin.getLogger().severe("Kiste konnte vor der Loot-Ausgabe nicht entfernt werden: " + e.getMessage());
-            }
-        }
+        private boolean safeDrop(Block block) {
+            if (block != null && block.getType() == Material.CHEST) {
+                try {
+                    if (block.getState() instanceof Chest chest) {
+                        chest.getBlockInventory().clear();
+                    }
 
-        private boolean safeDrop() {
+                    block.setType(Material.AIR, false);
+
+                    if (block.getType() != Material.AIR) {
+                        plugin.getLogger().severe("Kiste konnte nicht entfernt werden. Loot wird nicht zusätzlich ausgegeben.");
+                        return false;
+                    }
+
+                } catch (Exception e) {
+                    plugin.getLogger().severe("Kiste konnte nicht sicher entfernt werden: " + e.getMessage());
+                    return false;
+                }
+            }
+
             World world = targetLoc.getWorld();
 
             if (world == null) {
                 return false;
             }
 
+            List<Item> spawnedItems = new ArrayList<>();
+
             try {
                 for (ItemStack item : loot) {
                     if (item != null && item.getType() != Material.AIR && item.getAmount() > 0) {
-                        world.dropItemNaturally(
-                                targetLoc.clone().add(0.5, 1, 0.5),
-                                item.clone()
+                        spawnedItems.add(
+                                world.dropItemNaturally(
+                                        targetLoc.clone().add(0.5, 1, 0.5),
+                                        item.clone()
+                                )
                         );
                     }
                 }
@@ -361,7 +363,13 @@ public class ChestSpawner {
                 return true;
 
             } catch (Exception e) {
-                plugin.getLogger().severe("Loot konnte nicht ausgegeben werden: " + e.getMessage());
+                for (Item spawned : spawnedItems) {
+                    if (spawned.isValid()) {
+                        spawned.remove();
+                    }
+                }
+
+                plugin.getLogger().severe("Loot-Ausgabe fehlgeschlagen: " + e.getMessage());
                 return false;
             }
         }
